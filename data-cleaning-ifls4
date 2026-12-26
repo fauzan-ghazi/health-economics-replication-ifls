@@ -1,0 +1,747 @@
+*==============================================================================*
+* IFLS 4 Data Preparation
+* Author        : Fauzan Ghazi Alauddin
+* Purpose       : Health Economics Research Project
+* Last modified : 23/9/26 (refactored for readability & reproducibility)
+*==============================================================================*
+
+clear all
+set more off
+capture log close
+
+*------------------------------------------------------------------------------*
+* 0. KONFIGURASI DIREKTORI (Cukup ubah $root atau atur dari 00_master.do)
+*------------------------------------------------------------------------------*
+if "$root" == "" global root "D:/[0.Health Econ Research Project]/Used data"
+
+global raw    "$root/IFLS 4/hh07_all_dta"
+global pce    "$root/pce-1993-1997_2000-2007"
+global proc   "$root/IFLS 4/data_center"
+global podes  "$proc"        // sesuaikan jika podes_district_2008.dta di folder lain
+global code   "$root/code"   // folder penyimpanan 00_labels_kabkota.do
+global logs   "$root/logs"
+
+capture mkdir "$proc"
+capture mkdir "$logs"
+log using "$logs/ifls4_datapreparation.log", replace text
+
+*------------------------------------------------------------------------------*
+* 0b. HELPER PROGRAM: KONVERSI JENJANG & KELAS KE TAHUN PENDIDIKAN
+*------------------------------------------------------------------------------*
+capture program drop calc_educ_yrs
+program define calc_educ_yrs
+    syntax , type(varname) grade(varname) gen(name) [noschool(varname) misszero]
+
+    quietly {
+        gen `gen' = .
+
+        // Tidak pernah sekolah (khusus Modul BA)
+        if "`noschool'" != "" {
+            replace `gen' = 0 if `noschool' == 3 | `type' == 1
+        }
+
+        // SD, MI (2, 72) & Paket A (11)
+        replace `gen' = 0       if inlist(`type', 2, 72, 11) & `grade' == 0
+        replace `gen' = `grade' if inlist(`type', 2, 72)     & inrange(`grade', 1, 6)
+        replace `gen' = 6       if inlist(`type', 2, 72, 11) & `grade' == 7
+        replace `gen' = 1       if inlist(`type', 2, 72, 11) & `grade' == 98
+
+        // SMP, SMP Kejuruan, MTs, Paket B (3, 4, 73, 12)
+        replace `gen' = 6 + `grade' if inlist(`type', 3, 4, 73, 12) & inrange(`grade', 0, 3)
+        replace `gen' = 9           if inlist(`type', 3, 4, 73, 12) & `grade' == 7
+        replace `gen' = 7           if inlist(`type', 3, 4, 73, 12) & `grade' == 98
+
+        // SMA, SMK, MA (5, 6, 74) & Paket C (15)
+        replace `gen' = 9 + `grade' if inlist(`type', 5, 6, 74, 15) & inrange(`grade', 0, 2)
+        replace `gen' = 12          if inlist(`type', 5, 6, 74)     & `grade' == 3
+        replace `gen' = 12          if inlist(`type', 5, 6, 74, 15) & `grade' == 7
+        replace `gen' = 10          if inlist(`type', 5, 6, 74, 15) & `grade' == 98
+
+        // Diploma (60)
+        replace `gen' = 12 + `grade' if `type' == 60 & inrange(`grade', 0, 3)
+        replace `gen' = 15           if `type' == 60 & `grade' == 7
+        replace `gen' = 13           if `type' == 60 & `grade' == 98
+
+        // Universitas Terbuka (13) & Sarjana S1 (61)
+        replace `gen' = 12 + `grade' if inlist(`type', 13, 61) & inrange(`grade', 0, 3)
+        replace `gen' = 16           if inlist(`type', 13, 61) & inlist(`grade', 4, 5, 7)
+        replace `gen' = 16           if `type' == 61           & `grade' == 6
+        replace `gen' = 13           if `type' == 61           & `grade' == 98
+
+        // Magister S2 (62)
+        replace `gen' = 16 + `grade' if `type' == 62 & inrange(`grade', 0, 2)
+        replace `gen' = 18           if `type' == 62 & `grade' == 7
+        replace `gen' = 17           if `type' == 62 & `grade' == 98
+
+        // Doktor S3 (63)
+        replace `gen' = 18 + `grade' if `type' == 63 & inrange(`grade', 0, 4)
+        replace `gen' = 22           if `type' == 63 & `grade' == 7
+        replace `gen' = 19           if `type' == 63 & `grade' == 98
+
+        // Pertahankan perilaku asli dl06 == . -> 0 (bila diminta)
+        if "`misszero'" != "" {
+            replace `gen' = 0 if missing(`type')
+        }
+    }
+end
+
+
+*==============================================================================*
+* BAGIAN 1: DATA TINGKAT INDIVIDU
+*==============================================================================*
+
+*------------------------------------------------------------------------------*
+* 1.1 Karakteristik Individu & Roster Orang Tua (bk_ar1)
+*------------------------------------------------------------------------------*
+use "$raw/bk_ar1.dta", clear
+keep hhid07 pid07 pidlink ar01a ar01i ar02b ar07 ar09 ar10 ar11 ar13
+
+* Simpan roster KRT/Pasangan untuk modul depresi orang tua (single-pass)
+preserve
+    drop if ar01a == 0
+    keep if inlist(ar02b, 1, 2)
+    gen dad = (ar07 == 1)
+    gen mom = (ar07 == 3)
+    keep hhid07 pid07 dad mom
+    ren (hhid07 pid07) (hhid pid)
+    duplicates drop hhid pid, force
+    tempfile parent_roster
+    save `parent_roster'
+restore
+
+* Dummy demografi & relasi rumah tangga
+gen male    = (ar07 == 1)
+gen head_hh = (ar02b == 1)
+gen spouse  = (ar02b == 2)
+gen child   = (ar02b == 3)
+gen married = (ar13 == 2)
+
+la def male_lbl    1 "Male"                  0 "Female"
+la def head_lbl    1 "Head of the household" 0 "Otherwise"
+la def spouse_lbl  1 "Spouse"                0 "Otherwise"
+la def child_lbl   1 "Biological children"   0 "Otherwise"
+la def married_lbl 1 "Married"               0 "Otherwise"
+la val male    male_lbl
+la val head_hh head_lbl
+la val spouse  spouse_lbl
+la val child   child_lbl
+la val married married_lbl
+
+* Saudara kandung per rumah tangga
+ren ar02b relation_to_headhh
+gen is_bio_child = (relation_to_headhh == 3)
+bysort hhid07: egen total_bio_children = total(is_bio_child)
+egen sibling_id = group(hhid07) if is_bio_child == 1
+
+la var is_bio_child       "Anak kandung kepala rumah tangga (1=Ya)"
+la var total_bio_children "Total anak kandung di rumah tangga (roster)"
+la var sibling_id         "ID kelompok saudara kandung per rumah tangga"
+
+* Usia & kohort usia
+ren ar09 age
+recode age ///
+    (min/14 = 1 "<15")   (15/20 = 2 "15-20") (21/25 = 3 "21-25") ///
+    (26/30  = 4 "26-30") (31/35 = 5 "31-35") (36/40 = 6 "36-40") ///
+    (41/45  = 7 "41-45") (46/50 = 8 "46-50") (51/55 = 9 "51-55") ///
+    (56/60  = 10 "56-60") (61/65 = 11 "61-65") (66/100 = 12 "65+") ///
+    (else   = .), gen(age_cohort)
+la var age_cohort "Age cohort"
+
+keep if inlist(ar01a, 1, 2, 5, 11)
+ren (hhid07 pid07 ar10 ar11) (hhid pid pid_ayah pid_ibu)
+keep hhid pid pidlink male head_hh spouse child age age_cohort married ///
+     relation_to_headhh ar01i pid_ayah pid_ibu is_bio_child total_bio_children sibling_id
+
+tempfile ind_chr
+save `ind_chr'
+
+*------------------------------------------------------------------------------*
+* 1.2 Pendidikan Individu (b3a_dl1)
+*------------------------------------------------------------------------------*
+use "$raw/b3a_dl1.dta", clear
+keep hhid07 pid07 dl06 dl07
+
+calc_educ_yrs, type(dl06) grade(dl07) gen(educ_level) misszero
+
+gen attend_ibtidaiyah = (dl06 == 72)
+gen attend_tsnawiyah  = (dl06 == 73) // ejaan asli dipertahankan agar kompatibel
+gen attend_aliyah     = (dl06 == 74)
+gen islamic_schooling = inlist(dl06, 72, 73, 74)
+
+ren (hhid07 pid07) (hhid pid)
+keep hhid pid educ_level attend_ibtidaiyah attend_tsnawiyah attend_aliyah islamic_schooling
+
+tempfile ind_edu
+save `ind_edu'
+
+*------------------------------------------------------------------------------*
+* 1.3 Riwayat Pendidikan: Umum vs Islam & Negeri vs Swasta (b3a_dl2)
+*------------------------------------------------------------------------------*
+use "$raw/b3a_dl2.dta", clear
+keep hhid07 pid07 pidlink dl2type dl10 dl11
+drop if missing(dl10)
+
+* A. Jenis sekolah (umum vs madrasah)
+gen is_general = inlist(dl10, 2, 3, 4, 5, 6)
+gen is_islamic = inlist(dl10, 72, 73, 74)
+gen is_mi      = (dl10 == 72)
+gen is_mts     = (dl10 == 73)
+gen is_ma      = (dl10 == 74)
+
+bysort pidlink: egen total_general = sum(is_general)
+bysort pidlink: egen total_islamic = sum(is_islamic)
+bysort pidlink: egen ever_mi       = max(is_mi)
+bysort pidlink: egen ever_mts      = max(is_mts)
+bysort pidlink: egen ever_ma       = max(is_ma)
+
+gen edu_track = .
+replace edu_track = 1 if total_general > 0 & total_islamic == 0
+replace edu_track = 2 if total_islamic > 0 & total_general == 0
+replace edu_track = 3 if total_islamic > 0 & total_general > 0
+la def track_lbl 1 "Umum Sepenuhnya" 2 "Islam Sepenuhnya" 3 "Campuran"
+la val edu_track track_lbl
+la var edu_track "Jalur Riwayat Pendidikan (SD-SMA)"
+
+gen umum     = (edu_track == 1)
+gen islam    = (edu_track == 2)
+gen campuran = (edu_track == 3)
+
+gen total_isl_stage = ever_mi + ever_mts + ever_ma
+gen islamic_stage   = 0 if edu_track == 1
+replace islamic_stage = 1 if ever_mi == 1  & total_isl_stage == 1
+replace islamic_stage = 2 if ever_mts == 1 & total_isl_stage == 1
+replace islamic_stage = 3 if ever_ma == 1  & total_isl_stage == 1
+replace islamic_stage = 4 if total_isl_stage >= 2
+
+la def stage_lbl ///
+    0 "0: Umum Sepenuhnya" ///
+    1 "1: Hanya MI (Dasar)" ///
+    2 "2: Hanya MTs (Menengah Pertama)" ///
+    3 "3: Hanya MA (Menengah Atas)" ///
+    4 "4: Multi-Jenjang Madrasah (>=2 jenjang)"
+la val islamic_stage stage_lbl
+la var islamic_stage "Kategori Jenjang Pendidikan Islam (MI/MTs/MA)"
+la var ever_mi  "Pernah Sekolah di MI (1 = Ya)"
+la var ever_mts "Pernah Sekolah di MTs (1 = Ya)"
+la var ever_ma  "Pernah Sekolah di MA (1 = Ya)"
+
+* B. Administrasi sekolah (negeri vs swasta)
+recode dl11 (1=1) (2=2) (3=3) (4=4) (5 6 8 = 5) (95=6) (else=.), gen(admin_type)
+la def admin_lbl 1 "Negeri Umum" 2 "Negeri Agama" 3 "Swasta Umum" ///
+                 4 "Swasta Islam" 5 "Swasta Agama Lain" 6 "Lainnya"
+la val admin_type admin_lbl
+la var admin_type "Administrasi Sekolah"
+
+gen is_public  = inlist(dl11, 1, 2)
+gen is_private = inlist(dl11, 3, 4, 5, 6, 8)
+bysort pidlink: egen total_public  = sum(is_public)
+bysort pidlink: egen total_private = sum(is_private)
+
+gen admin_track = .
+replace admin_track = 1 if total_public > 0  & total_private == 0
+replace admin_track = 2 if total_private > 0 & total_public == 0
+replace admin_track = 3 if total_public > 0  & total_private > 0
+la def adm_track_lbl 1 "Negeri Sepenuhnya" 2 "Swasta Sepenuhnya" 3 "Campuran (Negeri & Swasta)"
+la val admin_track adm_track_lbl
+la var admin_track "Jalur Administrasi (Negeri/Swasta)"
+
+* Ambil baris pendidikan tertinggi per individu
+bysort pidlink (dl2type): keep if _n == _N
+drop is_general is_islamic is_mi is_mts is_ma total_general total_islamic ///
+     total_isl_stage is_public is_private total_public total_private
+
+ren (hhid07 pid07) (hhid pid)
+duplicates drop hhid pid, force
+
+tempfile ind_rec_edu
+save `ind_rec_edu'
+
+*------------------------------------------------------------------------------*
+* 1.4 Asuransi Kesehatan (b3b_ak1)
+*------------------------------------------------------------------------------*
+use "$raw/b3b_ak1.dta", clear
+keep hhid07 pid07 pidlink ak01 ak02
+gen owns_ins = (ak01 == 1 | ak02 == 1)
+collapse (max) has_health_ins = owns_ins, by(hhid07 pid07 pidlink)
+mvencode has_health_ins, mv(0)
+la def ins_lbl 1 "Have Health Insurance" 0 "No Insurance"
+la val has_health_ins ins_lbl
+ren (hhid07 pid07) (hhid pid)
+
+tempfile ind_ins
+save `ind_ins'
+
+*------------------------------------------------------------------------------*
+* 1.5 Kesehatan Mental / CES-D 10 (b3b_kp)
+*------------------------------------------------------------------------------*
+use "$raw/b3b_kp.dta", clear
+keep hhid07 pid07 pidlink kptype kp02
+reshape wide kp02, i(hhid07 pid07) j(kptype) string
+
+ren (kp02A kp02B kp02C kp02D kp02E kp02F kp02G kp02H kp02I kp02J) ///
+    (bothered concentration depressed effort hopeful fearful sleepless happy isolated unmotivated)
+
+recode bothered concentration depressed effort fearful sleepless isolated unmotivated ///
+    (1=0) (2=1) (3=2) (4=3) (8 9 = .), ///
+    gen(s_bothered s_concentration s_depressed s_effort s_fearful s_sleepless s_isolated s_unmotivated)
+recode hopeful happy ///
+    (1=3) (2=2) (3=1) (4=0) (8 9 = .), ///
+    gen(s_hopeful s_happy)
+
+egen cesd_score = rowtotal(s_bothered s_concentration s_depressed s_effort s_hopeful ///
+                           s_fearful s_sleepless s_happy s_isolated s_unmotivated), missing
+gen depression = (cesd_score >= 10) if !missing(cesd_score)
+la def dep_lbl 1 "Significant Depression Risk (>=10)" 0 "Low/Normal (<10)"
+la val depression dep_lbl
+
+ren (hhid07 pid07) (hhid pid)
+keep hhid pid pidlink cesd_score depression
+
+tempfile ind_dep
+save `ind_dep'
+
+*------------------------------------------------------------------------------*
+* 1.6 Partisipasi Sosial: Arisan & Kegiatan Masyarakat (b3b_pm1 & b3b_pm3)
+*------------------------------------------------------------------------------*
+use "$raw/b3b_pm1.dta", clear
+keep hhid07 pid07 pm01
+gen ikut_arisan = (pm01 == 1)
+drop pm01
+duplicates drop hhid07 pid07, force
+tempfile soceng_arisan
+save `soceng_arisan'
+
+use "$raw/b3b_pm3.dta", clear
+keep hhid07 pid07 pm16
+gen is_active = (pm16 == 1)
+collapse (sum) total_activities = is_active, by(hhid07 pid07)
+
+merge 1:1 hhid07 pid07 using `soceng_arisan', nogen
+mvencode total_activities ikut_arisan, mv(0)
+
+gen final_activities = total_activities + ikut_arisan
+recode final_activities (0=0) (1/2=1) (3/4=2) (5/max=3), gen(soc_eng_cat)
+la def soc_lbl ///
+    0 "0: Tidak Aktif (0 kegiatan)" ///
+    1 "1: Partisipasi Rendah (1-2 kegiatan)" ///
+    2 "2: Partisipasi Sedang (3-4 kegiatan)" ///
+    3 "3: Partisipasi Tinggi (>= 5 kegiatan)"
+la val soc_eng_cat soc_lbl
+la var soc_eng_cat "Kategori Partisipasi Sosial (Termasuk Arisan)"
+la var ikut_arisan "Dummy Partisipasi Arisan (Hanya)"
+ren (hhid07 pid07) (hhid pid)
+
+tempfile ind_soceng
+save `ind_soceng'
+
+*------------------------------------------------------------------------------*
+* 1.7 Kebiasaan Merokok (b3b_km)
+*------------------------------------------------------------------------------*
+use "$raw/b3b_km.dta", clear
+keep hhid07 pid07 pidlink km01a km04
+
+gen smoke_cat = .
+replace smoke_cat = 1 if km01a == 1 & km04 == 1
+replace smoke_cat = 2 if km01a == 1 & inlist(km04, 2, 3)
+replace smoke_cat = 3 if km01a == 3
+
+la def smoke_lbl 1 "1: Masih merokok" 2 "2: Sudah berhenti" 3 "3: Tidak merokok sama sekali"
+la val smoke_cat smoke_lbl
+la var smoke_cat "Kategori Kebiasaan Merokok"
+
+ren (hhid07 pid07) (hhid pid)
+keep hhid pid pidlink smoke_cat
+duplicates drop hhid pid, force
+
+tempfile ind_smoke
+save `ind_smoke'
+
+*------------------------------------------------------------------------------*
+* 1.8 Kondisi Kesehatan Khusus / Disabilitas (b3b_cd2) & Penyakit Kronis (b3b_cd3)
+*------------------------------------------------------------------------------*
+use "$raw/b3b_cd2.dta", clear
+keep hhid07 pid07 pidlink cd01
+gen terdiagnosa = (cd01 == 1)
+collapse (max) any_health_cond = terdiagnosa ///
+         (sum) total_health_cond = terdiagnosa ///
+         (firstnm) pidlink, by(hhid07 pid07)
+la def cond_lbl 1 "1: Memiliki riwayat cacat/kondisi khusus" 0 "0: Tidak memiliki"
+la val any_health_cond cond_lbl
+la var any_health_cond   "Dummy Menderita Minimal 1 Disabilitas/Kondisi Khusus"
+la var total_health_cond "Total Jumlah Disabilitas/Kondisi Khusus yang Diderita"
+ren (hhid07 pid07) (hhid pid)
+
+tempfile ind_hcond
+save `ind_hcond'
+
+use "$raw/b3b_cd3.dta", clear
+keep hhid07 pid07 cd05
+gen sakit_kronis = (cd05 == 1)
+collapse (max) any_chronic_disease = sakit_kronis ///
+         (sum) total_chronic_disease = sakit_kronis, by(hhid07 pid07)
+la def chron_lbl 1 "1: Memiliki riwayat penyakit kronis" 0 "0: Tidak memiliki"
+la val any_chronic_disease chron_lbl
+la var any_chronic_disease   "Dummy Menderita Minimal 1 Penyakit Kronis"
+la var total_chronic_disease "Total Jumlah Penyakit Kronis yang Diderita"
+ren (hhid07 pid07) (hhid pid)
+
+tempfile ind_chron
+save `ind_chron'
+
+*------------------------------------------------------------------------------*
+* 1.9 Tambalan Pendidikan Orang Tua dari Modul BA (b3b_ba0)
+*------------------------------------------------------------------------------*
+use "$raw/b3b_ba0.dta", clear
+keep hhid07 pid07 pidlink ba05p ba08p ba09p ba05m ba08m ba09m
+
+calc_educ_yrs, type(ba08p) grade(ba09p) noschool(ba05p) gen(ba_dad_educ)
+calc_educ_yrs, type(ba08m) grade(ba09m) noschool(ba05m) gen(ba_mom_educ)
+
+foreach p in dad mom {
+    local sfx = cond("`p'" == "dad", "p", "m")
+    gen ba_`p'_islamic = .
+    replace ba_`p'_islamic = 0 if ba05`sfx' == 3 | (!missing(ba08`sfx') & !inlist(ba08`sfx', 98, 99))
+    replace ba_`p'_islamic = 1 if inlist(ba08`sfx', 72, 73, 74)
+}
+
+drop if pidlink == ""
+keep pidlink ba_dad_educ ba_dad_islamic ba_mom_educ ba_mom_islamic
+duplicates drop pidlink, force
+
+tempfile modul_ba_ortu
+save `modul_ba_ortu'
+
+
+*==============================================================================*
+* BAGIAN 2: DATA TINGKAT RUMAH TANGGA
+*==============================================================================*
+
+*------------------------------------------------------------------------------*
+* 2.1 Wilayah, Pulau, Kabupaten/Kota, & Supply Madrasah (bk_sc)
+*------------------------------------------------------------------------------*
+use "$raw/bk_sc.dta", clear
+keep hhid07 sc05 sc010707 sc020707 sc030707
+
+gen urban = (sc05 == 1)
+la def urban_lbl 1 "Lived in urban areas" 0 "Otherwise"
+la val urban urban_lbl
+
+ren (sc010707 sc020707 sc030707) (prov_code district_code subdistrict_code)
+
+gen province = prov_code
+la def province_lbl ///
+    11 "Aceh" 12 "Sumatera Utara" 13 "Sumatera Barat" 14 "Riau" 15 "Jambi" ///
+    16 "Sumatera Selatan" 17 "Bengkulu" 18 "Lampung" 19 "Kep. Bangka Belitung" 21 "Kep. Riau" ///
+    31 "DKI Jakarta" 32 "Jawa Barat" 33 "Jawa Tengah" 34 "DI Yogyakarta" 35 "Jawa Timur" 36 "Banten" ///
+    51 "Bali" 52 "NTB" 53 "NTT" ///
+    61 "Kalimantan Barat" 62 "Kalimantan Tengah" 63 "Kalimantan Selatan" ///
+    64 "Kalimantan Timur" 65 "Kalimantan Utara" ///
+    71 "Sulawesi Utara" 72 "Sulawesi Tengah" 73 "Sulawesi Selatan" ///
+    74 "Sulawesi Tenggara" 75 "Gorontalo" 76 "Sulawesi Barat" ///
+    81 "Maluku" 82 "Maluku Utara" 91 "Papua Barat" 94 "Papua"
+la val province province_lbl
+
+* Jumlah madrasah per provinsi (sumber eksternal — cantumkan referensinya di README)
+recode prov_code ///
+    (11=183) (12=397) (13=169) (14=262) (15=146) (16=168) (17=34) (18=201) (19=22) (21=27) ///
+    (31=75)  (32=664) (33=465) (34=36)  (35=1051) (36=257) ///
+    (51=11)  (52=316) (53=23) ///
+    (61=80)  (62=51)  (63=127) (64=61)  (65=0) ///
+    (71=17)  (72=115) (73=263) (74=72)  (75=30) (76=39) ///
+    (81=25)  (82=46)  (91=7)   (94=11)  (else=.), gen(jumlah_ma)
+
+recode prov_code ///
+    (11=361) (12=891) (13=376) (14=558) (15=343) (16=398) (17=78) (18=616) (19=40) (21=58) ///
+    (31=234) (32=2503) (33=1527) (34=89) (35=3081) (36=799) ///
+    (51=28)  (52=739) (53=64) ///
+    (61=265) (62=149) (63=245) (64=156) (65=0) ///
+    (71=55)  (72=259) (73=668) (74=174) (75=67) (76=135) ///
+    (81=101) (82=134) (91=26)  (94=27)  (else=.), gen(jumlah_mts)
+
+recode prov_code ///
+    (11=575) (12=744) (13=123) (14=380) (15=263) (16=474) (17=126) (18=723) (19=31) (21=52) ///
+    (31=469) (32=3560) (33=3808) (34=159) (35=6886) (36=921) ///
+    (51=54)  (52=779) (53=152) ///
+    (61=387) (62=269) (63=415) (64=130) (65=0) ///
+    (71=80)  (72=188) (73=646) (74=130) (75=90) (76=150) ///
+    (81=125) (82=110) (91=40)  (94=32)  (else=.), gen(jumlah_mi)
+
+* Indeks pulau
+recode prov_code ///
+    (11 12 13 14 15 16 17 18 19 21 = 1 "Sumatera") ///
+    (31 32 33 34 35 36 51          = 2 "Jawa-Bali") ///
+    (61 62 63 64 65                = 3 "Kalimantan") ///
+    (52 53 71 72 73 74 75 76       = 4 "Sulawesi-NTT-NTB") ///
+    (81 82 91 94                   = 5 "Maluku-Papua") ///
+    (else = .), gen(island)
+
+* Kode kabupaten/kota & kecamatan
+gen id_district   = string(prov_code, "%02.0f") + string(district_code, "%02.0f")
+gen KabupatenKota = real(id_district)
+capture do "$code/00_labels_kabkota.do"
+capture la val KabupatenKota KabupatenKota
+
+gen kec_id = KabupatenKota * 1000 + subdistrict_code
+ren hhid07 hhid
+
+tempfile hh_region
+save `hh_region'
+
+*------------------------------------------------------------------------------*
+* 2.2 Kondisi Ekonomi & Standar Hidup Rumah Tangga (b2_kr — single-pass)
+*------------------------------------------------------------------------------*
+use "$raw/b2_kr.dta", clear
+keep hhid07 kr11 kr13 kr20 kr24 kr27 kr27a kr27b
+ren hhid07 hhid
+
+preserve
+    gen danasehat_program = (kr27 == 1)
+    gen sk_tidakmampu     = (kr27a == 1)
+    gen blt_card          = (kr27b == 1)
+    la def prog_lbl 1 "Yes" 0 "No"
+    la def dsh_lbl  1 "Participate in dana sehat program" 0 "No"
+    la def sktm_lbl 1 "Use SK Tidak mampu"                0 "No"
+    la def blt_lbl  1 "Have blt card"                     0 "No"
+    la val danasehat_program dsh_lbl
+    la val sk_tidakmampu     sktm_lbl
+    la val blt_card          blt_lbl
+    keep hhid danasehat_program sk_tidakmampu blt_card
+    tempfile hh_chr4a
+    save `hh_chr4a'
+restore
+
+gen sanitation     = !inlist(kr20, 1, 2)
+gen improved_water = !inlist(kr13, 1, 2, 3, 4, 10)
+gen cooking_fuel   =  inlist(kr24, 3, 4, 5)
+gen electricity    = (kr11 != 1)
+
+la def san_lbl  1 "Worsened sanitation"      0 "Improved sanitation"
+la def wat_lbl  1 "Worsened water"           0 "Improved water"
+la def fuel_lbl 1 "Not using gas/electricity" 0 "Otherwise"
+la def elec_lbl 1 "Not using electricity"    0 "Otherwise"
+la val sanitation     san_lbl
+la val improved_water wat_lbl
+la val cooking_fuel   fuel_lbl
+la val electricity    elec_lbl
+
+keep hhid sanitation improved_water cooking_fuel electricity
+tempfile hh_living
+save `hh_living'
+
+*------------------------------------------------------------------------------*
+* 2.3 Konsumsi Bulanan & Indikator MPI (b1_ks1, b1_ks2, b1_ks3)
+*------------------------------------------------------------------------------*
+* KS1: Konsumsi mingguan dikonversi ke bulanan + konsumsi daging/susu
+use "$raw/b1_ks1.dta", clear
+keep hhid07 ks1type ks02 ks03
+egen total_wk   = rowtotal(ks02 ks03)
+gen  total_mo   = total_wk * 52 / 12
+gen  val_meat   = total_wk if inlist(ks1type, "K", "L", "M", "N", "P", "Q")
+
+preserve
+    collapse (sum) total_ks1_hh = total_mo, by(hhid07)
+    ren hhid07 hhid
+    save "$proc/hh_consump1_4.dta", replace   // output terpisah (tidak di-merge ke master)
+restore
+
+collapse (sum) meat_milk = val_meat, by(hhid07)
+gen dep_meat = (meat_milk == 0)
+la def dep_meat_lbl 1 "Not consume meat or milk in a week" 0 "Otherwise"
+la val dep_meat dep_meat_lbl
+keep hhid07 dep_meat
+ren hhid07 hhid
+tempfile hh_meat
+save `hh_meat'
+
+* KS2: Konsumsi non-pangan bulanan (output terpisah)
+use "$raw/b1_ks2.dta", clear
+keep hhid07 ks06
+egen total_per_item = rowtotal(ks06)
+collapse (sum) total_ks2_hh = total_per_item, by(hhid07)
+ren hhid07 hhid
+save "$proc/hh_consump2_4.dta", replace
+
+* KS3: Konsumsi tahunan dikonversi ke bulanan + pembelian pakaian
+use "$raw/b1_ks3.dta", clear
+keep hhid07 ks3type ks08 ks09a
+egen total_yr     = rowtotal(ks08 ks09a)
+gen  total_mo     = total_yr / 12
+gen  val_clothes  = total_yr if ks3type == "A"
+
+preserve
+    collapse (sum) total_ks3_hh = total_mo, by(hhid07)
+    ren hhid07 hhid
+    save "$proc/hh_consump3_4.dta", replace   // output terpisah (tidak di-merge ke master)
+restore
+
+collapse (sum) clothes_exp = val_clothes, by(hhid07)
+gen buy_clothes = (clothes_exp == 0)
+la def buy_clothes_lbl 1 "Not buying clothes in a year" 0 "Otherwise"
+la val buy_clothes buy_clothes_lbl
+keep hhid07 buy_clothes
+ren hhid07 hhid
+tempfile hh_clothes
+save `hh_clothes'
+
+*------------------------------------------------------------------------------*
+* 2.4 Pengeluaran Per Kapita / PCE (pce07nom)
+*------------------------------------------------------------------------------*
+use "$pce/pce07nom.dta", clear
+keep hhid07 hhsize pce lnpce
+format pce %15.2fc
+ren hhid07 hhid
+tempfile hh_pce
+save `hh_pce'
+
+*------------------------------------------------------------------------------*
+* 2.5 Aset Likuid Rumah Tangga (b2_hr1)
+*------------------------------------------------------------------------------*
+use "$raw/b2_hr1.dta", clear
+keep hhid07 hrtype hr01 hr02
+
+gen own_saving  = (hrtype == "G" & hr01 == 1)
+gen own_vehicle = (hrtype == "E" & hr01 == 1)
+gen own_jewelry = (hrtype == "J" & hr01 == 1)
+gen val_saving  = hr02 if own_saving  == 1
+gen val_vehicle = hr02 if own_vehicle == 1
+gen val_jewelry = hr02 if own_jewelry == 1
+
+collapse (max) own_saving own_vehicle own_jewelry val_saving val_vehicle val_jewelry, by(hhid07)
+mvencode own_saving own_vehicle own_jewelry val_saving val_vehicle val_jewelry, mv(0)
+
+la def own_lbl       1 "Have asset" 0 "Otherwise"
+la def low_asset_lbl 1 "Assets <= 500,000 or no asset" 0 "Otherwise"
+
+gen saving      = (own_saving  == 1)
+gen vehicles    = (own_vehicle == 1)
+gen jewelry     = (own_jewelry == 1)
+gen low_saving  = (val_saving  <= 500000)
+gen low_vehicle = (val_vehicle <= 500000)
+gen low_jewelry = (val_jewelry <= 500000)
+la val saving vehicles jewelry own_lbl
+la val low_saving low_vehicle low_jewelry low_asset_lbl
+
+egen total_liquid_assets = rowtotal(val_saving val_vehicle val_jewelry)
+la var total_liquid_assets "Total value of liquid assets (saving, vehicle, jewelry)"
+format total_liquid_assets %15.2fc
+
+gen low_liquid_assets = (total_liquid_assets <= 500000)
+la def low_liquid_lbl 1 "Total liquid assets <= 500,000 or no liquid assets" 0 "Total > 500,000"
+la val low_liquid_assets low_liquid_lbl
+
+ren hhid07 hhid
+tempfile hh_assets
+save `hh_assets'
+
+*------------------------------------------------------------------------------*
+* 2.6 Riwayat Depresi Orang Tua (KRT & Pasangan)
+*------------------------------------------------------------------------------*
+use `parent_roster', clear
+merge 1:1 hhid pid using `ind_dep', keep(master match) nogen
+
+gen cesd_ayah = cesd_score if dad == 1
+gen dep_ayah  = depression if dad == 1
+gen cesd_ibu  = cesd_score if mom == 1
+gen dep_ibu   = depression if mom == 1
+
+collapse (max) cesd_ayah dep_ayah cesd_ibu dep_ibu, by(hhid)
+
+gen parent_depressed = 0
+replace parent_depressed = 1 if dep_ayah == 1 | dep_ibu == 1
+replace parent_depressed = . if missing(dep_ayah) & missing(dep_ibu)
+
+la def pdep_lbl 1 "1: Ortu Depresi (Ayah/Ibu >= 10)" 0 "0: Ortu Normal (< 10)"
+la val parent_depressed pdep_lbl
+la var parent_depressed "Dummy Riwayat Depresi Orang Tua"
+la var cesd_ayah "Skor CES-D Ayah"
+la var cesd_ibu  "Skor CES-D Ibu"
+la var dep_ayah  "Dummy Depresi Ayah"
+la var dep_ibu   "Dummy Depresi Ibu"
+
+tempfile hh_pdep
+save `hh_pdep'
+
+
+*==============================================================================*
+* BAGIAN 3: MASTER MERGE & PENAMBALAN DATA ORANG TUA
+*==============================================================================*
+
+* 3.1 Merge tingkat individu (1:1)
+use `ind_chr', clear
+foreach f in ind_edu ind_rec_edu ind_ins ind_dep ind_soceng ind_smoke ind_hcond ind_chron {
+    merge 1:1 hhid pid using ``f'', nogen
+}
+
+* Asumsi individu di luar modul penyakit/sosial = 0
+mvencode any_health_cond total_health_cond any_chronic_disease total_chronic_disease ///
+         soc_eng_cat ikut_arisan, mv(0)
+
+compress
+save "$proc/ind_master_final_4.dta", replace
+
+* 3.2 Merge tingkat rumah tangga (m:1)
+foreach f in hh_region hh_chr4a hh_pce hh_living hh_meat hh_clothes hh_assets {
+    merge m:1 hhid using ``f'', nogen
+}
+merge m:1 hhid using `hh_pdep', keep(master match) nogen
+
+* 3.3 Finalisasi awal & filter responden
+sort hhid pid
+gen year = 2007
+la var year "Survey Year"
+keep if ar01i == 1
+
+gen real_id = real(pidlink)
+format real_id %12.0f
+order real_id cesd_score depression educ_level islamic_schooling
+
+* 3.4 Merge data PODES 2008
+merge m:1 KabupatenKota using "$podes/podes_district_2008.dta", keep(master match) nogen
+
+* 3.5 Pendidikan orang tua dari roster (PID Ayah & Ibu)
+foreach p in ayah ibu {
+    preserve
+        keep hhid pid educ_level islamic_schooling
+        drop if missing(hhid) | missing(pid)
+        duplicates drop hhid pid, force
+        local pref = cond("`p'" == "ayah", "dad", "mom")
+        ren (pid educ_level islamic_schooling) (pid_`p' `pref'_educ `pref'_islamic)
+        tempfile ref_`p'
+        save `ref_`p''
+    restore
+}
+
+merge m:1 hhid pid_ayah using `ref_ayah', keep(master match) nogen
+merge m:1 hhid pid_ibu  using `ref_ibu',  keep(master match) nogen
+
+* 3.6 Patch missing value pendidikan orang tua dengan Modul BA
+merge m:1 pidlink using `modul_ba_ortu', keep(master match) nogen
+
+foreach p in dad mom {
+    replace `p'_educ    = ba_`p'_educ    if missing(`p'_educ)
+    replace `p'_islamic = ba_`p'_islamic if missing(`p'_islamic)
+}
+drop ba_dad_educ ba_dad_islamic ba_mom_educ ba_mom_islamic
+
+recode dad_educ (0/6 = 1 "SD/Sederajat") (7/9 = 2 "SMP") (10/12 = 3 "SMA") (13/25 = 4 "Perguruan Tinggi"), gen(d_dadeduc)
+recode mom_educ (0/6 = 1 "SD/Sederajat") (7/9 = 2 "SMP") (10/12 = 3 "SMA") (13/25 = 4 "Perguruan Tinggi"), gen(d_momeduc)
+
+la var dad_educ    "Father's Years of Education"
+la var dad_islamic "Father attended Islamic School"
+la var mom_educ    "Mother's Years of Education"
+la var mom_islamic "Mother attended Islamic School"
+la var d_dadeduc   "Father's Education Category"
+la var d_momeduc   "Mother's Education Category"
+
+compress
+save "$proc/IFLS4_Master_Data_Clean.dta", replace
+
+
+*==============================================================================*
+* BAGIAN 4: DATASET SUBSAMPEL ANALISIS
+*==============================================================================*
+keep if inrange(age, 15, 22)
+compress
+save "$proc/child_15_to_22_years_4.dta", replace
+
+log close
