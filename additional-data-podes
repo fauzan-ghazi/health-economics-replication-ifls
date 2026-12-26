@@ -1,0 +1,105 @@
+*==============================================================================*
+* PODES Data Preparation (2008 & 2014)
+* Author        : Fauzan Ghazi Alauddin
+* Purpose       : Health Economics Research Project
+* Last modified : 23/09/2026 (refactored for readability & reproducibility)
+*==============================================================================*
+
+clear all
+set more off
+capture log close
+
+*------------------------------------------------------------------------------*
+* 0. KONFIGURASI DIREKTORI (Cukup ubah $root atau atur dari 00_master.do)
+*------------------------------------------------------------------------------*
+if "$root" == "" global root "D:/[0.Health Econ Research Project]/Used data"
+
+* Path file mentah .dbf (untuk GitHub, arahkan ke "$root/data/raw/...")
+if "$podes2014_file" == "" global podes2014_file ///
+    "$root/Pendataan Potensi Desa 2014 (Desa) [Pembelian 2024]-20260911T071016Z-1-001/Pendataan Potensi Desa 2014 (Desa) [Pembelian 2024]/Data Mikro Pendataan_Potensi_Desa_2014__Desa_/DATA/podes_desa_2014_d2.dbf"
+if "$podes2008_file" == "" global podes2008_file ///
+    "$root/Pendataan Potensi Desa 2008 (Desa) [Pembelian 2024]-20260911T071150Z-1-001/Pendataan Potensi Desa 2008 (Desa) [Pembelian 2024]/Data Mikro Pendataan_Potensi_Desa_2008__Desa_/DATA/pds2008_d2.dbf"
+
+* Folder output (menyesuaikan target merge IFLS 4 & IFLS 5)
+if "$proc_ifls4" == "" global proc_ifls4 "$root/IFLS 4/data_center"
+if "$proc_ifls5" == "" global proc_ifls5 "$root/IFLS 5/data_center"
+if "$logs"       == "" global logs       "$root/logs"
+
+capture mkdir "$proc_ifls4"
+capture mkdir "$proc_ifls5"
+capture mkdir "$logs"
+log using "$logs/podes_datapreparation.log", replace text
+
+*------------------------------------------------------------------------------*
+* 0b. HELPER PROGRAM: AGREGASI PODES DESA KE TINGKAT KABUPATEN/KOTA
+*------------------------------------------------------------------------------*
+capture program drop build_podes_district
+program define build_podes_district
+    syntax , infile(string) outfile(string) year(integer) ///
+             prov(name) kab(name) rel(name) masjid(name) langgar(name)
+
+    import dbase using "`infile'", clear
+    keep `prov' `kab' `rel' `masjid' `langgar'
+
+    ren `prov'    raw_prov
+    ren `kab'     raw_kab
+    ren `rel'     majority_religion
+    ren `masjid'  num_masjid
+    ren `langgar' num_langgar
+
+    * Sisipkan "0" di depan jika kode provinsi/kabupaten masih 1 digit
+    capture confirm string variable raw_prov
+    if !_rc replace raw_prov = "0" + raw_prov if length(raw_prov) == 1
+    capture confirm string variable raw_kab
+    if !_rc replace raw_kab  = "0" + raw_kab  if length(raw_kab) == 1
+
+    * Generate ID wilayah & tahun
+    gen int    pyear         = `year'
+    gen int    prov_code     = real(raw_prov)
+    gen double KabupatenKota = (real(raw_prov) * 100) + real(raw_kab)
+
+    * Dummy desa mayoritas Islam (kode "01")
+    gen byte vill_is_islam = (majority_religion == "01")
+
+    * Agregasi ke tingkat kabupaten/kota
+    collapse (sum)  num_masjid num_langgar ///
+             (mean) prop_islam_vill = vill_is_islam, ///
+             by(prov_code KabupatenKota pyear)
+    gen total_islamic_worship = num_masjid + num_langgar
+
+    * Labelling variabel
+    la var pyear                 "Tahun PODES"
+    la var prov_code             "Kode Provinsi"
+    la var KabupatenKota         "Kode Kabupaten/Kota (4 digit)"
+    la var num_masjid            "Total Masjid di Tingkat Kabupaten"
+    la var num_langgar           "Total Langgar/Musholla di Tingkat Kabupaten"
+    la var prop_islam_vill       "Proporsi Desa Mayoritas Islam di Tingkat Kabupaten (0-1)"
+    la var total_islamic_worship "Jumlah tempat ibadah umat muslim"
+
+    compress
+    save "`outfile'", replace
+end
+
+
+*==============================================================================*
+* 1. PODES 2014 (untuk merge ke IFLS 5)
+*==============================================================================*
+build_podes_district, ///
+    infile("$podes2014_file") ///
+    outfile("$proc_ifls5/podes_district_2014.dta") ///
+    year(2014) ///
+    prov(R101) kab(R102) ///
+    rel(R802) masjid(R803A) langgar(R803B)
+
+
+*==============================================================================*
+* 2. PODES 2008 (untuk merge ke IFLS 4)
+*==============================================================================*
+build_podes_district, ///
+    infile("$podes2008_file") ///
+    outfile("$proc_ifls4/podes_district_2008.dta") ///
+    year(2008) ///
+    prov(PROP) kab(KAB) ///
+    rel(R702) masjid(R703A) langgar(R703B)
+
+log close
