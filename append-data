@@ -1,0 +1,90 @@
+*==============================================================================*
+* Append IFLS 4 & IFLS 5 & Pembentukan Subsampel Analisis (Pooled & Panel)
+* Author        : Fauzan Ghazi Alauddin
+* Purpose       : Health Economics Research Project
+* Last modified : 23/09/2026 (refactored for readability & reproducibility)
+*==============================================================================*
+
+clear all
+set more off
+capture log close
+
+*------------------------------------------------------------------------------*
+* 0. KONFIGURASI DIREKTORI (Cukup ubah $root atau atur dari 00_master.do)
+*------------------------------------------------------------------------------*
+if "$root"     == "" global root     "D:/[0.Health Econ Research Project]/Used data"
+if "$ifls4"    == "" global ifls4    "$root/IFLS 4/data_center"
+if "$ifls5"    == "" global ifls5    "$root/IFLS 5/data_center"
+if "$gabungan" == "" global gabungan "$root/Gabungan"
+if "$logs"     == "" global logs     "$root/logs"
+
+capture mkdir "$gabungan"
+capture mkdir "$logs"
+log using "$logs/data_append.log", replace text
+
+
+*==============================================================================*
+* 1. APPEND MASTER DATA (IFLS 4 & IFLS 5)
+*==============================================================================*
+use "$ifls4/IFLS4_Master_Data_Clean.dta", clear
+append using "$ifls5/IFLS5_Master_Data_Clean.dta", force
+
+* Dummy wilayah Jawa-Bali
+gen byte jawa_bali = (island == 2)
+la def jawa_bali_lbl 1 "Jawa-Bali" 0 "Luar Jawa-Bali"
+la val jawa_bali jawa_bali_lbl
+la var jawa_bali "Dummy Wilayah Jawa-Bali (1=Ya)"
+
+compress
+save "$gabungan/IFLS_Master.dta", replace
+
+* Cek opsional keunikan panel (aktifkan jika ingin memverifikasi tidak ada duplikat):
+* isid pidlink year
+
+
+*==============================================================================*
+* 2. FILTER DASAR OBSERVASI VALID UNTUK SELURUH SUBSAMPEL
+*==============================================================================*
+drop if missing(educ_level, depression)
+
+
+*==============================================================================*
+* 3. SUBSAMPEL 1: USIA 15 TAHUN KE ATAS (POOLED & BALANCED PANEL)
+*==============================================================================*
+preserve
+    keep if age >= 15 & !missing(age)
+
+    * 3a. Pooled cross-section
+    save "$gabungan/sample_15_plus_pooled.dta", replace
+
+    * 3b. Balanced panel (muncul di kedua wave)
+    bysort pidlink: gen tot = _N
+    drop if tot == 1
+    compress
+    save "$gabungan/sample_15_plus_panel.dta", replace
+restore
+
+
+*==============================================================================*
+* 4. SUBSAMPEL 2: USIA 15-22 TAHUN (SMA - KULIAH)
+*==============================================================================*
+
+* 4a. Pooled cross-section (tanpa membatasi status relation_to_headhh)
+preserve
+    keep if inrange(age, 15, 22)
+    save "$gabungan/child_15_to_22_pooled.dta", replace
+restore
+
+* 4b. Panel data (usia 15-22 pada IFLS 5 / 2014, tarik riwayat IFLS 4 / 2007)
+bysort pidlink: gen tot = _N
+keep if tot == 2
+
+gen byte is_target_age_2014 = (inrange(age, 15, 22) & year == 2014)
+bysort pidlink: egen keep_this_person = max(is_target_age_2014)
+keep if keep_this_person == 1
+
+drop is_target_age_2014 keep_this_person tot
+compress
+save "$gabungan/child_15_to_22_panel.dta", replace
+
+log close
