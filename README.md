@@ -16,11 +16,11 @@ This repository is dedicated exclusively to **data cleaning** and **data analysi
 
 ## Script Overview
 
-1. `00_prepare_podes.do` *(optional/auxiliary)* — Imports and aggregates village-level PODES 2008 and 2014 data to the district (*kabupaten/kota*) level.
-2. `01_prepare_ifls4.do` — Cleans and constructs individual- and household-level variables from IFLS 4 (2007).
-3. `02_prepare_ifls5.do` — Cleans and constructs individual- and household-level variables from IFLS 5 (2014), including manual per capita expenditure (PCE) construction replicated from earlier-wave PCE code (see note below).
-4. `03_append_ifls.do` — Appends the cleaned IFLS 4 and IFLS 5 datasets and constructs the pooled and panel analytical subsamples *(subject to ongoing cleanup)*.
-5. `04_main_and_heterogeneity.do` — Runs the main estimations (OLS, Poisson AME/IRR, LPM, Probit AME), dose-response tests, subgroup heterogeneity analyses, cross-tabulations, *t*-tests, and ANOVA.
+1. `additional-data-podes` *(optional/auxiliary)* — Imports and aggregates village-level PODES 2008 and 2014 data to the district (*kabupaten/kota*) level.
+2. `data-cleaning-ifls4` — Cleans and constructs individual- and household-level variables from IFLS 4 (2007).
+3. `data-cleaning-ifls5` — Cleans and constructs individual- and household-level variables from IFLS 5 (2014), including manual per capita expenditure (PCE) construction replicated from earlier-wave PCE code (see note below).
+4. `append-data` — Appends the cleaned IFLS 4 and IFLS 5 datasets and constructs the pooled and panel analytical subsamples *(subject to ongoing cleanup)*.
+5. `data-analysis` — Runs the main estimations (OLS, Poisson AME/IRR, LPM, Probit AME), dose-response tests, subgroup heterogeneity analyses, cross-tabulations, *t*-tests, and ANOVA.
 
 ## Note on IFLS 5 Per Capita Expenditure (PCE) Construction
 
