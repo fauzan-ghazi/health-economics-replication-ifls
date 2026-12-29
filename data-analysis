@@ -1,9 +1,9 @@
 *==============================================================================*
 * Main Regression (OLS, Poisson, LPM, Probit) & Heterogeneity Analysis
 * Online Appendix Replication Script
-* Author        : Fauzan Ghazi Alauddin
+* Author code   : Fauzan Ghazi Alauddin
 * Purpose       : Health Economics Research Project
-* Last modified : 17/11/2026 (refactored for GitHub Online Appendix)
+* Last modified : 23/12/2026 
 * Requirements  : Stata 14+ and estout package (ssc install estout, replace)
 *==============================================================================*
 
