@@ -1,0 +1,419 @@
+*==============================================================================*
+* Main Regression (OLS, Poisson, LPM, Probit) & Heterogeneity Analysis
+* Online Appendix Replication Script
+* Author        : Fauzan Ghazi Alauddin
+* Purpose       : Health Economics Research Project
+* Last modified : 17/11/2026 (refactored for GitHub Online Appendix)
+* Requirements  : Stata 14+ and estout package (ssc install estout, replace)
+*==============================================================================*
+
+clear all
+set more off
+capture log close
+
+*------------------------------------------------------------------------------*
+* 0. KONFIGURASI DIREKTORI (Cukup ubah $root atau atur dari 00_master.do)
+*------------------------------------------------------------------------------*
+if "$root"     == "" global root     "D:/[0.Health Econ Research Project]/Used data"
+if "$gabungan" == "" global gabungan "$root/gabungan"
+if "$out"      == "" global out      "$gabungan/11_attempt"
+if "$logs"     == "" global logs     "$out"
+
+capture mkdir "$out"
+capture mkdir "$logs"
+log using "$logs/heterogeneity_full.log", replace text
+
+*------------------------------------------------------------------------------*
+* 0b. HELPER PROGRAM: ESTIMASI 4 KOLOM SUBKELOMPOK (OLS, POISSON, LPM, PROBIT)
+*------------------------------------------------------------------------------*
+capture program drop est_4col_subgroup
+program define est_4col_subgroup
+    syntax , cond(string) ctrls(string) margs(string) ///
+             outfile(string) title(string) mode(string)
+
+    eststo clear
+
+    * Col 1: OLS (CES-D Score)
+    quietly reg cesd_score i.schooltype `ctrls' if insample & (`cond'), vce(cluster kec_id)
+    estadd local prov_fe "Yes"
+    estadd local year_fe "Yes"
+    eststo m1
+
+    * Col 2: Poisson AME (CES-D Score)
+    quietly poisson cesd_score i.schooltype `ctrls' if insample & (`cond'), vce(cluster kec_id)
+    quietly margins, dydx(`margs') noestimcheck force post
+    estadd local prov_fe "Yes"
+    estadd local year_fe "Yes"
+    eststo m2
+
+    * Col 3: LPM (Depressed >= 10)
+    quietly reg depressed i.schooltype `ctrls' if insample & (`cond'), vce(cluster kec_id)
+    estadd local prov_fe "Yes"
+    estadd local year_fe "Yes"
+    eststo m3
+
+    * Col 4: Probit AME (Depressed >= 10) + filter otomatis variabel omitted
+    quietly probit depressed i.schooltype `ctrls' if insample & (`cond'), vce(cluster kec_id)
+    local bnames : colnames e(b)
+    local safe_marg ""
+    foreach v of local margs {
+        if "`v'" == "schooltype" | !ustrregexm(" `bnames' ", " ([0-9]+)?o\.`v' ") {
+            local safe_marg "`safe_marg' `v'"
+        }
+    }
+    quietly margins, dydx(`safe_marg') noestimcheck force post
+    estadd local prov_fe "Yes"
+    estadd local year_fe "Yes"
+    eststo m4
+
+    esttab m1 m2 m3 m4 using "`outfile'", ///
+        title("`title'") se star(* 0.10 ** 0.05 *** 0.01) ///
+        nobaselevels noomitted drop(*.province *.year, relax) ///
+        mtitles("OLS (CES-D)" "Poisson AME" "LPM (Depressed)" "Probit AME") ///
+        stats(prov_fe year_fe N r2, labels("Province FE" "Year FE" "Observations" "R-squared")) ///
+        `mode'
+end
+
+
+*==============================================================================*
+* BAGIAN 1: PEMBUATAN VARIABEL ANALISIS
+*==============================================================================*
+use "$gabungan/sample_15_plus_pooled.dta", clear
+
+*------------------------------------------------------------------------------*
+* 1.1 Indeks Kerentanan Rumah Tangga (0-11; 1 = Deprivasi/Rentan)
+*------------------------------------------------------------------------------*
+gen byte no_health_ins = (has_health_ins == 0) if !missing(has_health_ins)
+
+local vuln_vars sk_tidakmampu blt_card danasehat_program sanitation ///
+                improved_water cooking_fuel electricity dep_meat ///
+                buy_clothes low_liquid_assets no_health_ins
+
+sum `vuln_vars'
+
+* Opsi missing memastikan skor menjadi '.' jika seluruh 11 indikator kosong
+egen vuln_score = rowtotal(`vuln_vars'), missing
+tab vuln_score, missing
+
+recode vuln_score ///
+    (0     = 0 "0: Tidak Rentan (0)") ///
+    (1/2   = 1 "1: Kerentanan Rendah (1-2)") ///
+    (3/4   = 2 "2: Kerentanan Sedang (3-4)") ///
+    (5/11  = 3 "3: Kerentanan Tinggi (>=5)"), gen(vuln_cat)
+label var vuln_cat "Kategori Kerentanan Rumah Tangga"
+
+*------------------------------------------------------------------------------*
+* 1.2 Variabel Utama & Outcome
+* CATATAN PENTING: Pastikan pemetaan edu_track (2 vs 3) sesuai label di file
+* data_prep (di 01_prepare_ifls4.do & 02_prepare_ifls5.do: 2=Islam Sepenuhnya,
+* 3=Campuran). Kode di bawah masih mempertahankan urutan asli skrip estimasi.
+*------------------------------------------------------------------------------*
+gen byte d_year             = (year == 2007)
+gen byte pendidikan_islam   = inlist(edu_track, 2, 3)
+gen byte full_public        = (edu_track == 1)
+gen byte partially_religion = (edu_track == 2)
+gen byte full_religion      = (edu_track == 3)
+
+recode edu_track ///
+    (1 = 0 "Secular") ///
+    (2 = 1 "Partial Religious") ///
+    (3 = 2 "Full Religious") ///
+    (else = .), gen(schooltype)
+label var schooltype "Education Track"
+
+gen byte depressed = (cesd_score >= 10) if !missing(cesd_score)
+label var depressed "Depression Risk (CES-D >= 10)"
+
+*------------------------------------------------------------------------------*
+* 1.3 Kategori Pendidikan Ayah, Ibu, & Responden (5 Kategori)
+*------------------------------------------------------------------------------*
+label define educ5_lbl ///
+    1 "Tidak lulus SD" ///
+    2 "Lulusan SD" ///
+    3 "Lulusan SMP" ///
+    4 "Lulusan SMA" ///
+    5 "Lulusan Universitas"
+
+foreach p in dad mom {
+    recode `p'_educ (0/5=1) (6/8=2) (9/11=3) (12=4) (13/max=5) (else=.), gen(`p'educ)
+    label values `p'educ educ5_lbl
+}
+recode educ_level (0/5=1) (6/8=2) (9/11=3) (12=4) (13/max=5) (else=.), gen(resp_educ)
+label values resp_educ educ5_lbl
+
+* Region Jawa-Bali (kode provinsi BPS/IFLS 31-36 & 51)
+capture drop jawa_bali
+gen byte jawa_bali = inlist(province, 31, 32, 33, 34, 35, 36, 51) if !missing(province)
+label define jb_lbl 1 "Jawa-Bali" 0 "Outside Jawa-Bali"
+label values jawa_bali jb_lbl
+
+drop if missing(edu_track)
+
+
+*==============================================================================*
+* BAGIAN 2: SPESIFIKASI UTAMA & UJI KONSISTENSI VARIABEL KONTROL (S0 - S5)
+* (Sampel seluruhnya Muslim -> variabel agama tidak dimasukkan)
+*==============================================================================*
+global pre  i.male age i.dadeduc i.momeduc urban i.island i.year
+global med1 educ_level                                        // lama sekolah responden
+global med2 lnpce hhsize i.vuln_cat                           // ekonomi rumah tangga
+global med3 married i.soc_eng_cat                             // sosial
+global med4 i.smoke_cat any_health_cond any_chronic_disease   // kesehatan
+
+local s0 ""
+local s1 "$pre"
+local s2 "$pre $med1"
+local s3 "$pre $med1 $med2"
+local s4 "$pre $med1 $med2 $med3"
+local s5 "$pre $med1 $med2 $med3 $med4"
+
+local spec_titles `" "No control" "Pre" "+Educ" "+Econ" "+Social" "+Health" "'
+
+* Sampel konsisten lintas spesifikasi
+quietly reg cesd_score i.schooltype `s5' if !missing(depressed, kec_id)
+capture drop insample
+gen byte insample = e(sample)
+tab insample
+
+estimates clear
+eststo clear
+
+*------------------------------------------------------------------------------*
+* 2.1 CES-D Score: OLS (S0 - S5)
+*------------------------------------------------------------------------------*
+forvalues k = 0/5 {
+    local fe_flag = cond(`k' == 0, "No", "Yes")
+    quietly eststo c`k': reg cesd_score i.schooltype `s`k'' if insample, vce(cluster kec_id)
+    estadd local island_fe "`fe_flag'"
+    estadd local year_fe   "`fe_flag'"
+}
+
+esttab c0 c1 c2 c3 c4 c5 using "$out/spec_cesd_ols_full.rtf", ///
+    se star(* 0.10 ** 0.05 *** 0.01) ///
+    nobaselevels noomitted drop(*.island *.year, relax) ///
+    mtitles(`spec_titles') ///
+    stats(island_fe year_fe N r2, labels("Island FE" "Year FE" "Observations" "R-squared")) ///
+    replace
+
+*------------------------------------------------------------------------------*
+* 2.2 CES-D Score: Poisson (AME & IRR, S0 - S5)
+*------------------------------------------------------------------------------*
+forvalues k = 0/5 {
+    local fe_flag = cond(`k' == 0, "No", "Yes")
+    poisson cesd_score i.schooltype `s`k'' if insample, vce(cluster kec_id) nolog
+    estadd local island_fe "`fe_flag'"
+    estadd local year_fe   "`fe_flag'"
+    estimates store pr`k'
+
+    quietly margins, dydx(*) post
+    estadd local island_fe "`fe_flag'"
+    estadd local year_fe   "`fe_flag'"
+    eststo pm`k'
+}
+
+esttab pm0 pm1 pm2 pm3 pm4 pm5 using "$out/spec_cesd_poisson_full.rtf", ///
+    se star(* 0.10 ** 0.05 *** 0.01) ///
+    nobaselevels noomitted drop(*.island *.year, relax) ///
+    mtitles(`spec_titles') ///
+    stats(island_fe year_fe N, labels("Island FE" "Year FE" "Observations")) ///
+    replace
+
+esttab pr0 pr1 pr2 pr3 pr4 pr5 using "$out/spec_cesd_poisson_irr.rtf", ///
+    eform se star(* 0.10 ** 0.05 *** 0.01) ///
+    nobaselevels noomitted drop(*.island *.year, relax) ///
+    mtitles(`spec_titles') ///
+    stats(island_fe year_fe N, labels("Island FE" "Year FE" "Observations")) ///
+    replace
+
+* Diagnostik overdispersi (opsional): Negative Binomial
+summarize cesd_score if insample, detail
+nbreg cesd_score i.schooltype `s5' if insample, vce(cluster kec_id) nolog
+margins, dydx(*)
+
+*------------------------------------------------------------------------------*
+* 2.3 Depressed (Dummy): LPM (S0 - S5)
+*------------------------------------------------------------------------------*
+forvalues k = 0/5 {
+    local fe_flag = cond(`k' == 0, "No", "Yes")
+    quietly eststo d`k': reg depressed i.schooltype `s`k'' if insample, vce(cluster kec_id)
+    estadd local island_fe "`fe_flag'"
+    estadd local year_fe   "`fe_flag'"
+}
+
+esttab d0 d1 d2 d3 d4 d5 using "$out/spec_depress_lpm_full.rtf", ///
+    se star(* 0.10 ** 0.05 *** 0.01) ///
+    nobaselevels noomitted drop(*.island *.year, relax) ///
+    mtitles(`spec_titles') ///
+    stats(island_fe year_fe N r2, labels("Island FE" "Year FE" "Observations" "R-squared")) ///
+    replace
+
+*------------------------------------------------------------------------------*
+* 2.4 Depressed (Dummy): Probit AME (S0 - S5)
+*------------------------------------------------------------------------------*
+forvalues k = 0/5 {
+    local fe_flag = cond(`k' == 0, "No", "Yes")
+    probit depressed i.schooltype `s`k'' if insample, vce(cluster kec_id) nolog
+    estimates store pb`k'
+
+    quietly margins, dydx(*) post
+    estadd local island_fe "`fe_flag'"
+    estadd local year_fe   "`fe_flag'"
+    eststo bm`k'
+}
+
+esttab bm0 bm1 bm2 bm3 bm4 bm5 using "$out/spec_depress_probit_full.rtf", ///
+    se star(* 0.10 ** 0.05 *** 0.01) ///
+    nobaselevels noomitted drop(*.island *.year, relax) ///
+    mtitles(`spec_titles') ///
+    stats(island_fe year_fe N, labels("Island FE" "Year FE" "Observations")) ///
+    replace
+
+*------------------------------------------------------------------------------*
+* 2.5 Uji Dose-Response: H0 (2.schooltype = 1.schooltype)
+*------------------------------------------------------------------------------*
+foreach m in c0 c1 c2 c3 c4 c5 d0 d1 d2 d3 d4 d5 ///
+             pr0 pr1 pr2 pr3 pr4 pr5 pb0 pb1 pb2 pb3 pb4 pb5 {
+    estimates restore `m'
+    display _n "== Model `m': H0 (2.schooltype = 1.schooltype) =="
+    test 2.schooltype = 1.schooltype
+}
+
+foreach m in pm5 bm5 {
+    estimates restore `m'
+    display _n "== AME `m': H0 (2.schooltype = 1.schooltype) =="
+    test 2.schooltype = 1.schooltype
+}
+
+*------------------------------------------------------------------------------*
+* 2.6 Tabel Ringkas Utama: Pre-treatment vs All Controls (4 Estimator)
+*------------------------------------------------------------------------------*
+esttab c1 pm1 d1 bm1 c5 pm5 d5 bm5 using "$out/main_table.rtf", ///
+    keep(1.schooltype 2.schooltype) se star(* 0.10 ** 0.05 *** 0.01) ///
+    mtitles("OLS" "Poisson AME" "LPM" "Probit AME" ///
+            "OLS" "Poisson AME" "LPM" "Probit AME") ///
+    mgroups("Pre-treatment controls" "All controls", pattern(1 0 0 0 1 0 0 0)) ///
+    stats(island_fe year_fe N, labels("Island FE" "Year FE" "Observations")) ///
+    replace
+
+
+*==============================================================================*
+* BAGIAN 3: HETEROGENEITY ANALYSIS (4 KOLOM: OLS, POISSON AME, LPM, PROBIT AME)
+* Catatan: Bagian ini menggunakan Province FE & c.age##c.age sesuai skrip asli.
+*==============================================================================*
+local s5_het "i.male c.age##c.age i.dadeduc i.momeduc i.urban i.province i.year educ_level lnpce hhsize i.vuln_cat married i.soc_eng_cat i.smoke_cat any_health_cond any_chronic_disease"
+local m_base "schooltype male age dadeduc momeduc urban educ_level lnpce hhsize vuln_cat married soc_eng_cat smoke_cat any_health_cond any_chronic_disease"
+
+* Perbarui sampel konsisten untuk spesifikasi heterogenitas
+quietly reg cesd_score i.schooltype `s5_het' if !missing(depressed, kec_id)
+capture drop insample
+gen byte insample = e(sample)
+tab insample
+
+* 3.1 Tingkat Pendidikan (5 Kategori) -> het_education.rtf
+local drop_s "educ_level"
+local drop_m "educ_level"
+local ctrl_use : list s5_het - drop_s
+local marg_use : list m_base - drop_m
+
+levelsof resp_educ if insample, local(ed_levels)
+local mode "replace"
+foreach ed of local ed_levels {
+    local ed_lbl : label (resp_educ) `ed'
+    est_4col_subgroup, cond("resp_educ == `ed'") ctrls("`ctrl_use'") margs("`marg_use'") ///
+        outfile("$out/het_education.rtf") title("Subgroup Education: `ed_lbl'") mode("`mode'")
+    local mode "append"
+}
+
+* 3.2 Jenis Kelamin (Male vs Female) -> het_gender.rtf
+local drop_s "i.male"
+local drop_m "male"
+local ctrl_use : list s5_het - drop_s
+local marg_use : list m_base - drop_m
+
+local mode "replace"
+foreach g in 1 0 {
+    local g_title = cond(`g' == 1, "Subgroup: Male", "Subgroup: Female")
+    est_4col_subgroup, cond("male == `g'") ctrls("`ctrl_use'") margs("`marg_use'") ///
+        outfile("$out/het_gender.rtf") title("`g_title'") mode("`mode'")
+    local mode "append"
+}
+
+* 3.3 Lokasi (Urban vs Rural) -> het_urban.rtf
+local drop_s "i.urban"
+local drop_m "urban"
+local ctrl_use : list s5_het - drop_s
+local marg_use : list m_base - drop_m
+
+local mode "replace"
+foreach u in 1 0 {
+    local u_title = cond(`u' == 1, "Subgroup: Urban", "Subgroup: Rural")
+    est_4col_subgroup, cond("urban == `u'") ctrls("`ctrl_use'") margs("`marg_use'") ///
+        outfile("$out/het_urban.rtf") title("`u_title'") mode("`mode'")
+    local mode "append"
+}
+
+* 3.4 Wilayah (Jawa-Bali vs Outside Jawa-Bali) -> het_region.rtf
+local mode "replace"
+foreach r in 1 0 {
+    local r_title = cond(`r' == 1, "Subgroup: Jawa-Bali", "Subgroup: Outside Jawa-Bali")
+    est_4col_subgroup, cond("jawa_bali == `r'") ctrls("`s5_het'") margs("`m_base'") ///
+        outfile("$out/het_region.rtf") title("`r_title'") mode("`mode'")
+    local mode "append"
+}
+
+* 3.5 Status Merokok -> het_smoking.rtf
+local drop_s "i.smoke_cat"
+local drop_m "smoke_cat"
+local ctrl_use : list s5_het - drop_s
+local marg_use : list m_base - drop_m
+
+levelsof smoke_cat if insample, local(sm_levels)
+local mode "replace"
+foreach sm of local sm_levels {
+    local sm_lbl : label (smoke_cat) `sm'
+    est_4col_subgroup, cond("smoke_cat == `sm'") ctrls("`ctrl_use'") margs("`marg_use'") ///
+        outfile("$out/het_smoking.rtf") title("Subgroup Smoking Status: `sm_lbl'") mode("`mode'")
+    local mode "append"
+}
+
+
+*==============================================================================*
+* BAGIAN 4: CROSS-TABULATION & UJI PERBEDAAN RATA-RATA (t-test & ANOVA)
+*==============================================================================*
+preserve
+    keep if insample == 1
+
+    * 4.1 Cross-tabulation prevalensi depressed & rata-rata CES-D
+    foreach g in schooltype resp_educ male urban jawa_bali smoke_cat {
+        display _n "=== Cross-tab: `g' ==="
+        tab `g' depressed, row chi2
+        tab `g', summarize(cesd_score)
+    }
+
+    * Dummy jenis sekolah & pendidikan tanpa kategori "Tidak lulus SD"
+    gen byte secular     = (schooltype == 0) if inlist(schooltype, 0, 1, 2)
+    gen byte partial_rel = (schooltype == 1) if inlist(schooltype, 0, 1, 2)
+    gen byte full_rel    = (schooltype == 2) if inlist(schooltype, 0, 1, 2)
+    gen educ_clean       = resp_educ if inlist(resp_educ, 2, 3, 4, 5)
+    label values educ_clean educ5_lbl
+
+    local vars_st cesd_score depressed
+
+    * 4.2 Kelompok 2 kategori: Welch's independent-samples t-test
+    foreach g in male urban jawa_bali {
+        foreach v of local vars_st {
+            display _n "=== t-test: `v' by `g' ==="
+            ttest `v', by(`g') unequal reverse
+        }
+    }
+
+    * 4.3 Kelompok >=3 kategori: One-way ANOVA + Bonferroni post-hoc
+    foreach g in schooltype educ_clean smoke_cat {
+        foreach v of local vars_st {
+            display _n "=== ANOVA: `v' by `g' ==="
+            oneway `v' `g', tabulate bonferroni
+        }
+    }
+restore
+
+log close
